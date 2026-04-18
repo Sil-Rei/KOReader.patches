@@ -10,7 +10,8 @@ Download the .lua file and put it in your patches/ folder in the KOReader root d
 ## Usage
 After the installation a new menu item pops up in your library settings "Library Background...". Here you can choose your desired background or reset it to the default white. Try to match the background pictures resolution with the resolution of your device. E.g. 1264 x 1680 Pixel for the Kobo Libra Color.
 
+In the settings menu you can adjust the y offset in case you are using a simpleui navbar or else. 
+
 
 ## Disclaimer
-This is a rough implementation and super hacky. Use at your own risk :D Calling it an alpha build would not even be fitting. Only tested on Kobo Libra Color, using a device with different resolutions may result in random outcomes.
-
+This is a rough implementation. Use at your own risk :D
