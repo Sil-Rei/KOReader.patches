@@ -1,55 +1,78 @@
-local userpatch = require("userpatch")
-local logger = require("logger")
+-- Library background for the cover browser.
+-- Hook approach stolen from: https://github.com/Euphoriyy/appearance.koplugin
+
+
+local userpatch    = require("userpatch")
+local logger       = require("logger")
+
+local SETTINGS_KEY = "library_bg_path"
+local STRETCH_KEY  = "library_bg_stretch"       -- default: true
+local INVERT_KEY   = "library_bg_invert_nm"     -- default: false (keep as-is)
+local OFFSET_KEY   = "library_bg_y_offset"      -- default: 0 (px)
+local REFRESH_KEY  = "library_bg_force_refresh" -- default: false
 
 local function patchCoverBrowser(plugin)
-    local MosaicMenu = require("mosaicmenu")
-    local Blitbuffer = require("ffi/blitbuffer")
-    local RenderImage = require("ui/renderimage")
+    local FileManager = require("apps/filemanager/filemanager")
+    local ImageWidget = require("ui/widget/imagewidget")
+    local MosaicMenu  = require("mosaicmenu")
     local PathChooser = require("ui/widget/pathchooser")
-    local UIManager = require("ui/uimanager")
+    local Screen      = require("device").screen
+    local SpinWidget  = require("ui/widget/spinwidget")
+    local UIManager   = require("ui/uimanager")
 
-    local SETTINGS_KEY = "library_bg_path"
-    local bg_bb = nil
+    -- -----------------------------------------------------------------------
+    -- BG widget cache (module-level so paintTo can re-query it cheaply)
+    -- -----------------------------------------------------------------------
+    local bg_widget   = nil
 
-    local function loadBackground()
-        if bg_bb and bg_bb.free then
-            bg_bb:free()
+    local function freeBg()
+        if bg_widget and bg_widget.free then bg_widget:free() end
+        bg_widget = nil
+    end
+
+    local function getBg()
+        if bg_widget then return bg_widget end
+
+        local path = G_reader_settings:readSetting(SETTINGS_KEY)
+        if type(path) ~= "string" or path == "" then return nil end
+
+        local f = io.open(path, "rb")
+        if not f then
+            logger.warn("Library BG: file not found:", path)
+            return nil
         end
-        bg_bb = nil
-
-        local bg_path = G_reader_settings:readSetting(SETTINGS_KEY)
-        if type(bg_path) ~= "string" or bg_path == "" then
-            return
-        end
-
-        local f = io.open(bg_path, "rb")
-        if not f then return end
         f:close()
 
-        local raw_bb = RenderImage:renderImageFile(bg_path)
-        if not raw_bb then return end
+        local stretch = G_reader_settings:nilOrTrue(STRETCH_KEY)
+        local invert  = G_reader_settings:isTrue(INVERT_KEY)
 
-        local bb_type = raw_bb:getType()
-        if bb_type == Blitbuffer.TYPE_BB8A or 
-           bb_type == Blitbuffer.TYPE_BBRGB32 then
-            bg_bb = Blitbuffer.new(
-                raw_bb:getWidth(),
-                raw_bb:getHeight(),
-                Blitbuffer.TYPE_BBRGB32
-            )
-            bg_bb:fill(Blitbuffer.COLOR_WHITE)
-            bg_bb:alphablitFrom(raw_bb)
-            raw_bb:free()
-        else
-            bg_bb = raw_bb
+        bg_widget     = ImageWidget:new {
+            file                  = path,
+            width                 = Screen:getWidth(),
+            height                = Screen:getHeight(),
+            file_do_cache         = false,
+            alpha                 = true,
+            -- nil -> stretch to fill
+            -- 0   -> scale to fit, keep aspect ratio (letterboxed)
+            scale_factor          = stretch and nil or 0,
+            -- true means: do NOT invert in night mode
+            original_in_nightmode = not invert,
+        }
+        return bg_widget
+    end
+
+    local function reloadBg()
+        freeBg()
+        local fm = FileManager.instance
+        if fm then
+            fm:setupLayout()
+            UIManager:setDirty(fm, "ui")
         end
     end
 
-    loadBackground()
 
     local MosaicMenuItem = userpatch.getUpValue(
-        MosaicMenu._updateItemsBuildUI, 
-        "MosaicMenuItem"
+        MosaicMenu._updateItemsBuildUI, "MosaicMenuItem"
     )
     if MosaicMenuItem then
         local orig_build = MosaicMenu._updateItemsBuildUI
@@ -58,42 +81,54 @@ local function patchCoverBrowser(plugin)
             return orig_build(self)
         end
 
-        if not MosaicMenuItem.__library_bg_patched then
-            MosaicMenuItem.__library_bg_patched = true
+        if not MosaicMenuItem.__library_bg_underline_cleared then
+            MosaicMenuItem.__library_bg_underline_cleared = true
             local orig_paintTo = MosaicMenuItem.paintTo
-
             function MosaicMenuItem:paintTo(bb, x, y)
                 if self._underline_container then
                     self._underline_container.linesize = 0
-                    self._underline_container.padding = 0
-                end
-
-                if bg_bb and self.menu and self.entry and self.entry.idx then
-                    local first_idx = (self.menu.page - 1) * self.menu.perpage + 1
-                    if self.entry.idx == first_idx then
-                        local start_y = y
-                        if self.menu.item_margin then
-                            start_y = y - self.menu.item_margin
-                        end
-
-                        local dest_w = math.min(bg_bb:getWidth(), bb:getWidth())
-                        local dest_h = math.min(
-                            bg_bb:getHeight() - start_y, 
-                            bb:getHeight() - start_y
-                        )
-                        
-                        if dest_w > 0 and dest_h > 0 then
-                            bb:blitFrom(
-                                bg_bb, 0, start_y, 0, start_y, dest_w, dest_h
-                            )
-                        end
-                    end
+                    self._underline_container.padding  = 0
                 end
                 orig_paintTo(self, bb, x, y)
             end
         end
     end
 
+    if not FileManager.__library_bg_patched then
+        FileManager.__library_bg_patched = true
+        local orig_setupLayout = FileManager.setupLayout
+
+        function FileManager:setupLayout(...)
+            orig_setupLayout(self, ...)
+            if not (self[1] and self[1][1]) then return end
+
+            local fm_ui = self[1][1]
+            if fm_ui[1] then fm_ui[1].background = nil end
+
+            if not fm_ui.__library_bg_hooked then
+                fm_ui.__library_bg_hooked = true
+                local orig_paintTo = fm_ui.paintTo
+                function fm_ui:paintTo(bb, x, y)
+                    local bg = getBg()
+                    if bg then
+                        local y_off = tonumber(
+                            G_reader_settings:readSetting(OFFSET_KEY)
+                        ) or 0
+                        bg:paintTo(bb, x, y - y_off)
+                    end
+                    orig_paintTo(self, bb, x, y)
+                end
+            end
+
+            if getBg() and G_reader_settings:isTrue(REFRESH_KEY) then
+                UIManager:setDirty(self, "full")
+            end
+        end
+    end
+
+    -- -----------------------------------------------------------------------
+    -- Plugin menu entry
+    -- -----------------------------------------------------------------------
     if not plugin.__library_bg_menu_patched then
         plugin.__library_bg_menu_patched = true
         local orig_addToMainMenu = plugin.addToMainMenu
@@ -102,63 +137,140 @@ local function patchCoverBrowser(plugin)
             if orig_addToMainMenu then
                 orig_addToMainMenu(self, menu_items)
             end
-            
-            local is_already_added = false
+
             for _, item in ipairs(menu_items) do
-                if item.text == "Library Background..." then
-                    is_already_added = true
-                    break
-                end
+                if item.text == "Library Background..." then return end
             end
-            
-            if not is_already_added then
-                table.insert(menu_items, {
-                    text = "Library Background...",
-                    sub_item_table = {
-                        {
-                            text = "Choose Image",
-                            callback = function()
-                                local current = G_reader_settings:readSetting(
-                                    SETTINGS_KEY
-                                ) or "/mnt/onboard/"
-                                local start_dir = current:match("(.*)/") 
-                                    or "/mnt/onboard/"
-                                
-                                UIManager:show(PathChooser:new{
-                                    path = start_dir,
-                                    select_file = true,
-                                    show_files = true,
-                                    onConfirm = function(selected_path)
-                                        G_reader_settings:saveSetting(
-                                            SETTINGS_KEY, selected_path
+
+            table.insert(menu_items, {
+                text = "Library Background...",
+                sub_item_table = {
+                    {
+                        text = "Choose image",
+                        callback = function()
+                            local current = G_reader_settings:readSetting(SETTINGS_KEY)
+                                or "/mnt/onboard/"
+                            local start_dir = current:match("(.*)/")
+                                or "/mnt/onboard/"
+
+                            UIManager:show(PathChooser:new {
+                                path        = start_dir,
+                                select_file = true,
+                                show_files  = true,
+                                onConfirm   = function(selected_path)
+                                    G_reader_settings:saveSetting(
+                                        SETTINGS_KEY, selected_path
+                                    )
+                                    reloadBg()
+                                end,
+                            })
+                        end,
+                    },
+                    {
+                        text = "Clear image",
+                        callback = function()
+                            G_reader_settings:delSetting(SETTINGS_KEY)
+                            reloadBg()
+                        end,
+                        separator = true,
+                    },
+                    {
+                        text = "Stretch to fit",
+                        checked_func = function()
+                            return G_reader_settings:nilOrTrue(STRETCH_KEY)
+                        end,
+                        callback = function()
+                            local current =
+                                G_reader_settings:nilOrTrue(STRETCH_KEY)
+                            G_reader_settings:saveSetting(
+                                STRETCH_KEY, not current
+                            )
+                            reloadBg()
+                        end,
+                    },
+                    {
+                        text = "Invert in night mode",
+                        checked_func = function()
+                            return G_reader_settings:isTrue(INVERT_KEY)
+                        end,
+                        callback = function()
+                            local current =
+                                G_reader_settings:isTrue(INVERT_KEY)
+                            G_reader_settings:saveSetting(
+                                INVERT_KEY, not current
+                            )
+                            if Screen.night_mode then reloadBg() end
+                        end,
+                        separator = true,
+                    },
+                    {
+                        text_func = function()
+                            local v = tonumber(
+                                G_reader_settings:readSetting(OFFSET_KEY)
+                            ) or 0
+                            return string.format(
+                                "Vertical offset: %d px", v
+                            )
+                        end,
+                        keep_menu_open = true,
+                        callback = function(touchmenu_instance)
+                            local current = tonumber(
+                                G_reader_settings:readSetting(OFFSET_KEY)
+                            ) or 0
+                            UIManager:show(SpinWidget:new {
+                                value           = current,
+                                value_min       = -500,
+                                value_max       = 500,
+                                value_step      = 5,
+                                value_hold_step = 25,
+                                title_text      =
+                                "Vertical BG offset (px)",
+                                info_text       =
+                                    "Positive = shift up, negative = shift "
+                                    .. "down. Use this to leave space for the "
+                                    .. "SimpleUI navbar or a custom header.",
+                                callback        = function(spin)
+                                    G_reader_settings:saveSetting(
+                                        OFFSET_KEY, spin.value
+                                    )
+                                    if touchmenu_instance then
+                                        touchmenu_instance:updateItems()
+                                    end
+                                    -- No reloadBg needed: the wrap reads the
+                                    -- setting on every paint. Just repaint.
+                                    if FileManager.instance then
+                                        UIManager:setDirty(
+                                            FileManager.instance, "ui"
                                         )
-                                        loadBackground()
-                                        if plugin.cover_menu then
-                                            plugin.cover_menu:updateItems()
-                                        end
-                                        UIManager:setDirty(nil, "ui")
-                                    end,
-                                })
-                            end,
-                        },
-                        {
-                            text = "Clear Image",
-                            callback = function()
-                                G_reader_settings:delSetting(SETTINGS_KEY)
-                                loadBackground()
-                                if plugin.cover_menu then
-                                    plugin.cover_menu:updateItems()
-                                end
-                                UIManager:setDirty(nil, "ui")
-                            end,
-                        }
-                    }
-                })
-            end
+                                    end
+                                end,
+                            })
+                        end,
+                    },
+                    {
+                        text = "Force full refresh on open",
+                        checked_func = function()
+                            return G_reader_settings:isTrue(REFRESH_KEY)
+                        end,
+                        callback = function()
+                            local current =
+                                G_reader_settings:isTrue(REFRESH_KEY)
+                            G_reader_settings:saveSetting(
+                                REFRESH_KEY, not current
+                            )
+                        end,
+                    },
+                },
+            })
         end
     end
-    
-    logger.info("Library BG: full patch applied!")
+
+
+    if FileManager.instance then
+        reloadBg()
+    end
+
+    logger.info("Library BG: applied (ImageWidget + setupLayout hook)")
 end
 
 userpatch.registerPatchPluginFunc("coverbrowser", patchCoverBrowser)
